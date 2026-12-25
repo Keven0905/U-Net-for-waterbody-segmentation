@@ -1,82 +1,142 @@
-# U-Net 水体分割
+# Keven0905
+---
+## Project Structure
+```
+U-Net-pytorch/
+├── img/
+├── logs/                           # Training log storage
+├── miou_out/                       # Mean Intersection-over-Union outputs
+├── model_data/                     # Pretrained model weights & configs
+├── nets/                           # Network architectures
+│   ├── densenet.py                 # DenseNet modules
+│   ├── MobileNet.py                # MobileNet modules
+│   ├── resnet.py                   # ResNet modules
+│   ├── vgg.py                      # VGG modules
+│   ├── unet.py                     # Core U-Net implementation
+│   ├──unet_training.py             # Contains training utilities including loss functions 
+├── pictureTools/                   # Image processing utilities
+├── utils/                          # Framework utilities
+│   ├── callbacks.py                # Training callbacks
+│   ├── dataloader.py               # Data loading functions
+│   ├── utils.py                    # Core utilities
+│   ├── utils_fit.py                # Training routines
+│   ├── utils_fit_bayes.py          # Bayesian optimization integration
+│   └── utils_metrics.py            # Evaluation metrics
+├── VOCdevkit/                      # Pascal VOC dataset
+│   ├── ImageSets
+│   ├── JPEGImages
+│   └── SegmentationClass         
+├── get_miou.py                     # mIoU calculation script
+├── json_to_dataset.py              # Dataset conversion tool
+├── predict.py                      # Inference script
+├── requirements.txt                # Dependency list
+├── summary.py                      # Model summary generator
+├── train.py                        # Main training script
+├── train_ACO.py                    # Ant Colony Optimization training
+├── trainalpha.py                   # Alpha Optimization training
+├── train_bayes_los.psy             # Bayesian loss optimization to search best alpha and beta
+├── train_GA.py                     # Genetic Algorithm training
+├── train_pso.py                    # Particle Swarm Optimization training
+├── voc_annotation.py               # Dataset annotation tool
+└── unet.py                         #
+```
 
-[论文](https://doi.org/10.3390/biomimetics10110732) · [实施计划、公式对照、假设与验证记录](IMPLEMENTATION.md)
+---
+## Module Descriptions
+### Nets Structure(`nets`)
+- [`nets/densenet.py`](./densenet.py)
+Implements the DenseNet architecture with dense blocks and transition layers for multi-scale feature extraction, supporting pretrained weight loading.
+- [`nets/MobileNet.py`](./MobileNet.py)
+Defines a MobileNetV2 backbone with channel adaptation layers to integrate features into a pyramid structure for downstream tasks.
+- [`nets/resnet.py`](./resnet.py)
+Provides ResNet variants ( ResNet50) using bottleneck blocks to extract hierarchical features for feature pyramid networks.
+- [`nets/unet.py`](./unet.py)
+Builds a U-Net model with CBAM attention and multi-backbone support (VGG, ResNet, etc.) for semantic segmentation tasks.
+- [`nets/unet_training.py`](./unet_training.py)
+Contains training utilities including loss functions (CE, Focal, Dice), weight initialization, and learning rate schedulers for U-Net optimization.
+- [`nets/vgg.py`](./vgg.py)
+Adapts VGG16 to return intermediate feature maps for feature pyramid applications, with pretrained weight support.
+### Framework Utilities(`utils`)
+- [`utils/callbacks.py`](./callbacks.py)
+Implements training callbacks for loss tracking, metric evaluation (mIoU, F1-score), and visualization, along with model checkpointing and TensorBoard logging.
+- [`utils/dataloader.py`](./dataloader.py)
+Defines dataset handling, preprocessing, and data augmentation (scaling, flipping, HSV adjustments) for semantic segmentation tasks using VOC-format data.
+- [`utils/utils.py`](./utils.py)
+Provides utility functions for image processing (color conversion, resizing), reproducibility (seed setting), learning rate retrieval, and pretrained weight downloads.
+- [`utils/utils_fit.py`](./utils_fit.py)
+Manages complete training/validation cycles per epoch, including loss computation (CE/Focal + Dice), mixed-precision training, and model checkpointing.
+- [`utils/utils_fit_bayes.py`](./utils_fit_bayes.py)
+Extends training loops with configurable loss coefficients (λ, β) and multi-GPU support for flexible optimization strategies.
+- [`utils/utils_metrics.py`](./utils_metrics.py)
+Computes segmentation metrics (IoU, precision, recall, F-score), generates confusion matrices, and visualizes class-wise performance via plots.
+### Training Function
+- [`train.py`](train.py)
+Main training script for U-Net segmentation with multi-backbone support, configurable training phases (freeze/unfreeze), and mixed-precision training.
+  
+   **Model Training Process**
 
-## 环境
+  Before training, it is necessary to download the pre-trained weights first.
+  
+  Link: https://pan.baidu.com/s/1A22fC5cPRb74gqrpq7O9-A
+  
+  Extraction code: 6n2c
+  
+  After the download is completed, put the pre-training weight file into the model_data folder
+  
+  1.Using the Datasets I provided
+  
+  Put the voc dataset I provided into VOCdevkit and run voc_annotation.py.Run train.py for training.
+  
+  2.Using the Datasets your own
+  
+  Firsst,Note to use the VOC format for training.
+  Before training, place the label file in the SegmentationClass under the VOC2007 folder in the VOCdevkit folder.
+  place the image files in JPEGImages under the VOC2007 folder in the VOCdevkit folder.
+  Generate the corresponding txt file using the voc_annotation.py file before training.
+  Note to modify the num_classes of train.py to the number of categories plus 1.
+  You can start training by running train.py.
 
-在仓库根目录使用 PowerShell 7。本机已安装 CUDA 版 PyTorch 的解释器如下。系统默认 python 没有安装 torch。
+- [`train_ACO.py`](train_ACO.py)
+Implements Ant Colony Optimization (ACO) to automatically tune hyperparameters (learning rate, batch size, etc.) for segmentation model training.
+- [`train_alpha.py`](train_alpha.py)
+Uses an Alpha Evolution algorithm to optimize hyperparameters through adaptive mutation and path-guided exploration.
+- [`train_bayes_loss.py`](train_bayes_loss.py)
+Leverages Bayesian optimization (via Optuna) to balance CE/Focal and Dice loss weights for improved segmentation metrics (mIoU, F1).
+- [`train_GA.py`](train_GA.py)
+Applies Genetic Algorithm (GA) with tournament selection and mutation to evolve optimal hyperparameter combinations.
+- [`train_pso.py`](train_pso.py)
+Employs Particle Swarm Optimization (PSO) to search for best hyperparameters by simulating particle movement in a search space.
+### Predict Function
+- [`unet.py`](unet.py)
+Implements a U-Net-based segmentation model with inference, visualization (mask blending), FPS calculation, ONNX export, and mIoU evaluation capabilities for semantic segmentation tasks.
+- [`predict.py`](predict.py)
+It serves as a multi-mode inference interface for a U-Net segmentation model, supporting image/video processing, batch prediction, ONNX conversion, and performance benchmarking across different operational scenarios.
 
-~~~powershell
-$python = 'D:\condaData\envs_dirs\myenv\python.exe'
-& $python -B -c "import torch; print(torch.__version__, torch.cuda.is_available())"
-& $python -B -m unittest discover -s tests -v
-~~~
+   **Model Test(Predict) Process**
+   First, replace the model_path in the unet.py file with the optimal.pth file obtained from training, and then run the predict.py file
+## Environment Setup
+We recommend using [Anaconda](https://www.anaconda.com/) to manage your Python environment. This project is based on **Python 3.11** with the following recommended configuration:
 
-在其他电脑上，将 $python 设置为对应 Python 3.11 解释器。先安装与显卡匹配的 torch 和 torchvision，再执行以下命令。requirements.txt 覆盖分割主流程。原仓库的标注转换、贝叶斯、ONNX 和视频工具有单独的可选依赖。
+| Library         | Version     |
+|----------------|-------------|
+| Python          | 3.11        |
+| CUDA            | 12.5        |
+| cuDNN           |             |
+| torch           |             |
+| torchvision     |             |
+| tensorboard     |             |
+|scipy            | 1.2.1       |
+|numpy            | 1.17.0      |
+|matplotlib       | 3.1.2       |
+|opencv_python    | 4.1.2.30    |
+|tqdm             | 4.60.0      |
+|Pillow           | 8.2.0       |
+|h5py             | 2.10.0      |
+|labelme          | 3.16.7      |
 
-~~~powershell
-& $python -m pip install -r requirements.txt
-~~~
+## Reference
+https://github.com/ggyyzm/pytorch_segmentation  
 
-## 数据
+https://github.com/bonlime/keras-deeplab-v3-plus
 
-默认目录为 VOCdevkit/VOC2007，JPEGImages 下的 jpg 与 SegmentationClass 下的 png 同名。水体用 1 或 255，背景用 0。命令仅重建图块坐标清单 patches.json。首次训练会自动生成缺失的清单，数据改变后需要手动重建。指定新数据时，生成和训练命令都传入相同的 --root 参数。
-
-~~~powershell
-& $python -B voc_annotation.py --seed 11
-~~~
-
-## 快速检查
-
-以下命令使用真实数据，只跑少量批次。输出目录与正式训练隔离。默认加载预训练编码器，ResNet50 优先使用 model_data/resnet50-19c8e357.pth。缺少权重时会尝试下载，离线检查可追加 --no-pretrained。
-
-~~~powershell
-& $python -B train_joint.py --population 3 --generations 3 --epochs 1 --steps 1 --val-steps 1 --batches 1 2 --optimizer both --tune-loss --out runs/check
-& $python -B predict.py --model runs/check/ensemble.json --image VOCdevkit/VOC2007/JPEGImages/tif1.jpg --output runs/check/mask.png
-~~~
-
-## 正式训练
-
-联合模式默认搜索 4 × 20 × 5 = 400 个候选，每个候选训练 1 轮，随后每个分支从头训练 200 轮。每轮使用完整训练集和验证集。显存不足时可减小 --batches 和 --val-batch。不要把快速检查的 --steps 和 --val-steps 带入正式实验。重复使用同一 --out 会更新同名文件，请为不同实验指定独立目录。
-
-~~~powershell
-& $python -B train_joint.py --out runs/joint
-~~~
-
-| 入口或参数 | 用途 |
-|---|---|
-| train.py | 固定参数训练，预训练 ResNet50、Adam、Focal + Dice、增强注意力 |
-| train_joint.py 或 train.py --mode joint | GA、ACO、PSO、AE 联合搜索，逐像素融合四组概率 |
-| train_GA.py、train_ACO.py、train_pso.py、train_alpha.py | 相同训练条件下分别使用单一搜索算法 |
-| --backbone resnet50 / vgg / densenet / mobilenet | 选择 ResNet50、VGG16、DenseNet121、MobileNetV2 |
-| --optimizer adam / sgd | 固定优化器。搜索模式下可用 both 同时搜索优化器 |
-| --loss ce 或 --loss focal | 选择分类损失，--beta 0 关闭 Dice，--no-attention 关闭注意力 |
-| --lambda-cls、--beta | 指定分类损失与 Dice 系数，默认各 1 |
-| --tune-loss | 进化搜索时同时优化两个损失系数 |
-| --adapt-loss ga 或 --adapt-loss pso | 正式训练期逐轮调权，增加每轮计算开销 |
-| --population、--generations、--trial-epochs | 每组种群大小、代数、每次候选训练轮数 |
-
-固定参数和消融示例可分别运行。
-
-~~~powershell
-& $python -B train.py --backbone resnet50 --optimizer adam --out runs/resnet_adam
-& $python -B train.py --no-attention --loss ce --beta 0 --out runs/ce
-& $python -B train.py --no-attention --loss focal --beta 0 --out runs/focal
-& $python -B train_pso.py --tune-loss --out runs/pso
-~~~
-
-## 推理和输出
-
-每次训练保存 config.json、分支最佳权重及 ensemble.json。搜索模式另存 search.json、trial.json 和各组候选最佳权重。search.json 包含各代候选、验证 F1、阶段融合权重及最终选择。移动 ensemble.json 时要一起移动同目录下对应的 .pth。推理也支持直接指定本版本的单个 .pth。
-
-~~~powershell
-& $python -B predict.py --model runs/joint/ensemble.json --image VOCdevkit/VOC2007/JPEGImages/tif1.jpg --output runs/joint/tif1.png
-~~~
-
-PNG 保留原图尺寸，像素值是 0 和 1，普通看图软件中接近全黑。单独运行 get_miou.py --model runs/joint/ensemble.json --split test 才会评估测试集。旧版完整分割权重与新结构不兼容。train_bayes_loss.py 和本地旧实验脚本不属于上述流程。
-
-## 参考项目
-
-- [ggyyzm/pytorch_segmentation](https://github.com/ggyyzm/pytorch_segmentation)
-- [bonlime/keras-deeplab-v3-plus](https://github.com/bonlime/keras-deeplab-v3-plus)
-- [bubbliiiing/unet-pytorch](https://github.com/bubbliiiing/unet-pytorch)
+https://github.com/bubbliiiing/unet-pytorch
