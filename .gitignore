@@ -3,3 +3,4 @@ __pycache__/
 /runs/
 /tmp/
 /VOCdevkit/VOC2007/patches.json
+/IMPLEMENTATION.md
