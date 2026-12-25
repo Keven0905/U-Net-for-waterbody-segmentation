@@ -1,22 +1,33 @@
+import argparse
+from pathlib import Path
+import torch
 import time
 import cv2
 import numpy as np
 from PIL import Image
-from unet import Unet_ONNX, Unet
+from unet import Unet_ONNX, Unet, segment
+
+from utils.engine import load_ensemble
+
 
 if __name__ == "__main__":
-    # -------------------------------------------------------------------------#
-    #   Modify self.colors in __init__ to change class color mappings
-    # -------------------------------------------------------------------------#
-    # ----------------------------------------------------------------------------------------------------------#
-    #   Operation modes:
-    #   'predict'         - Single image inference
-    #   'video'           - Real-time video/webcam processing
-    #   'fps'             - Computational performance benchmarking
-    #   'dir_predict'     - Batch prediction on directory
-    #   'export_onnx'     - Model conversion to ONNX format (requires PyTorch 1.7.1+)
-    #   'predict_onnx'    - Inference using exported ONNX model (modify Unet_ONNX params)
-    # ----------------------------------------------------------------------------------------------------------#
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", type=Path, default=Path("runs/joint/ensemble.json"))
+    parser.add_argument("--image", type=Path)
+    parser.add_argument("--output", type=Path, default=Path("mask.png"))
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    args = parser.parse_args()
+    if not args.model.is_file():
+        parser.error("Select a trained .pth file or ensemble.json with --model")
+    if args.image:
+        model = load_ensemble(args.model, args.device)
+        with Image.open(args.image) as image:
+            mask = segment(model, image, args.device)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        mask.save(args.output, format="PNG")
+        print(args.output)
+        raise SystemExit(0)
+
     mode = "predict"
     # -------------------------------------------------------------------------#
     #   count            - Enable pixel-wise counting and ratio calculation
@@ -25,7 +36,7 @@ if __name__ == "__main__":
     #   Only effective in 'predict' mode
     # -------------------------------------------------------------------------#
     count = False
-    name_classes = ["background", "1", "2", "3", "4", "5", "6", "7"]
+    name_classes = ["background", "water"]
     # ----------------------------------------------------------------------------------------------------------#
     #   video_path       - Input video path (0 for webcam)
     #   video_save_path  - Output video path (empty string disables saving)
@@ -52,7 +63,7 @@ if __name__ == "__main__":
     #   Directory processing parameters (only for 'dir_predict' mode)
     # -------------------------------------------------------------------------#
     dir_origin_path = "img/"
-    dir_save_path = "F:/DeepLearning/模型预测图片/2025.1.15"
+    dir_save_path = "runs/predictions"
     # -------------------------------------------------------------------------#
     #   simplify         - Enable ONNX graph optimization
     #   onnx_save_path  - Output path for ONNX model
@@ -61,7 +72,7 @@ if __name__ == "__main__":
     onnx_save_path = "model_data/models.onnx"
 
     if mode != "predict_onnx":
-        unet = Unet()
+        unet = Unet(model_path=args.model, cuda=args.device.startswith("cuda"))
     else:
         yolo = Unet_ONNX()
 

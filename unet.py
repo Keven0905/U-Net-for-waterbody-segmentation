@@ -5,49 +5,34 @@ import time
 import cv2
 import numpy as np
 import torch
-import torch.nn.functional as F
 from PIL import Image
-from torch import nn
 
-from nets.unet import Unet as unet
+from utils.engine import load_ensemble
+from utils.patches import tile_boxes
 from utils.utils import cvtColor, preprocess_input, resize_image, show_config
+
+
+@torch.inference_mode()
+def segment(model, image, device, size=512):
+    image = image.convert("RGB")
+    result = Image.new("L", image.size)
+    for left, top, right, bottom in tile_boxes(*image.size, size):
+        patch = image.crop((left, top, left + size, top + size))
+        x = torch.from_numpy(np.array(patch)).permute(2, 0, 1).to(device).float() / 255
+        labels = model(x.unsqueeze(0)).argmax(1)[0, :bottom-top, :right-left]
+        result.paste(Image.fromarray(labels.byte().cpu().numpy()), (left, top))
+    return result
 
 
 class Unet(object):
     _defaults = {
-        # -------------------------------------------------------------------#
-        #   model_path: Path to weight file in logs directory
-        #   Select weights with lower validation loss (not necessarily higher mIoU)
-        # -------------------------------------------------------------------#
-        "model_path": 'F:/unet-pytorch-main/logs/ep180-loss0.116-val_loss0.147.pth',
-        # --------------------------------#
-        #   Number of classes + 1 (including background)
-        # --------------------------------#
+        "model_path": "runs/joint/ensemble.json",
         "num_classes": 2,
-        # --------------------------------#
-        #   Backbone network architecture: vgg, resnet50
-        # --------------------------------#
-        "backbone": "resnet50",
-        # --------------------------------#
-        #   Input image dimensions [H, W]
-        # --------------------------------#
         "input_shape": [512, 512],
-        # -------------------------------------------------#
-        #   Visualization mode:
-        #   0: Blend segmentation with original image
-        #   1: Show segmentation mask only
-        #   2: Show original objects only (remove background)
-        # -------------------------------------------------#
         "mix_type": 0,
-        # --------------------------------#
-        #   CUDA acceleration flag
-        # --------------------------------#
         "cuda": True,
     }
 
-    # ---------------------------------------------------#
-    #   Initialize U-Net segmentation model
-    # ---------------------------------------------------#
     def __init__(self, **kwargs):
         self.__dict__.update(self._defaults)
         for name, value in kwargs.items():
@@ -72,79 +57,19 @@ class Unet(object):
         # ---------------------------------------------------#
         self.generate()
 
-        show_config(**self._defaults)
-
-    # ---------------------------------------------------#
-    #   Model initialization and weight loading
-    # ---------------------------------------------------#
     def generate(self, onnx=False):
-        self.net = unet(num_classes=self.num_classes, backbone=self.backbone)
+        self.cuda = self.cuda and torch.cuda.is_available() and not onnx
+        self.net = load_ensemble(self.model_path, "cuda" if self.cuda else "cpu")
 
-        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-        self.net.load_state_dict(torch.load(self.model_path, map_location=device))
-        self.net = self.net.eval()
-        print('{} model, and classes loaded.'.format(self.model_path))
-        if not onnx:
-            if self.cuda:
-                self.net = nn.DataParallel(self.net)
-                self.net = self.net.cuda()
-
-    # ---------------------------------------------------#
-    #   Perform image segmentation inference
-    # ---------------------------------------------------#
     def detect_image(self, image, count=False, name_classes=None):
-        # ---------------------------------------------------------#
-        #   Convert to RGB format to prevent grayscale errors
-        # ---------------------------------------------------------#
-        image = cvtColor(image)
-        # ---------------------------------------------------#
-        #   Preserve original image for visualization
-        # ---------------------------------------------------#
-        old_img = copy.deepcopy(image)
-        orininal_h = np.array(image).shape[0]
-        orininal_w = np.array(image).shape[1]
-        # ---------------------------------------------------------#
-        #   Resize with padding to maintain aspect ratio
-        # ---------------------------------------------------------#
-        image_data, nw, nh = resize_image(image, (self.input_shape[1], self.input_shape[0]))
-        # ---------------------------------------------------------#
-        #   Add batch dimension and normalize
-        # ---------------------------------------------------------#
-        image_data = np.expand_dims(np.transpose(preprocess_input(np.array(image_data, np.float32)), (2, 0, 1)), 0)
-
-        with torch.no_grad():
-            images = torch.from_numpy(image_data)
-            if self.cuda:
-                images = images.cuda()
-
-            # ---------------------------------------------------#
-            #   Forward pass through network
-            # ---------------------------------------------------#
-            pr = self.net(images)[0]
-            # ---------------------------------------------------#
-            #   Compute class probabilities per pixel
-            # ---------------------------------------------------#
-            pr = F.softmax(pr.permute(1, 2, 0), dim=-1).cpu().numpy()
-            # --------------------------------------#
-            #   Remove padding artifacts
-            # --------------------------------------#
-            pr = pr[int((self.input_shape[0] - nh) // 2): int((self.input_shape[0] - nh) // 2 + nh), \
-                 int((self.input_shape[1] - nw) // 2): int((self.input_shape[1] - nw) // 2 + nw)]
-            # ---------------------------------------------------#
-            #   Resize output to original dimensions
-            # ---------------------------------------------------#
-            pr = cv2.resize(pr, (orininal_w, orininal_h), interpolation=cv2.INTER_LINEAR)
-            # ---------------------------------------------------#
-            #   Obtain final class predictions
-            # ---------------------------------------------------#
-            pr = pr.argmax(axis=-1)
-
-        # ---------------------------------------------------------#
-        #   Class-wise pixel count analysis
-        # ---------------------------------------------------------#
+        image = image.convert("RGB")
+        old_img = image.copy()
+        original_w, original_h = image.size
+        name_classes = name_classes or ["background", "water"]
+        pr = np.asarray(self.get_miou_png(image))
         if count:
             classes_nums = np.zeros([self.num_classes])
-            total_points_num = orininal_h * orininal_w
+            total_points_num = original_h * original_w
             print('-' * 63)
             print("|%25s | %15s | %15s|" % ("Key", "Value", "Ratio"))
             print('-' * 63)
@@ -158,7 +83,7 @@ class Unet(object):
             print("classes_nums:", classes_nums)
 
         if self.mix_type == 0:
-            seg_img = np.reshape(np.array(self.colors, np.uint8)[np.reshape(pr, [-1])], [orininal_h, orininal_w, -1])
+            seg_img = np.reshape(np.array(self.colors, np.uint8)[np.reshape(pr, [-1])], [original_h, original_w, -1])
             # ------------------------------------------------#
             #   Alpha blending with original image
             # ------------------------------------------------#
@@ -166,7 +91,7 @@ class Unet(object):
             image = Image.blend(old_img, image, 0.7)
 
         elif self.mix_type == 1:
-            seg_img = np.reshape(np.array(self.colors, np.uint8)[np.reshape(pr, [-1])], [orininal_h, orininal_w, -1])
+            seg_img = np.reshape(np.array(self.colors, np.uint8)[np.reshape(pr, [-1])], [original_h, original_w, -1])
             image = Image.fromarray(np.uint8(seg_img))
 
         elif self.mix_type == 2:
@@ -189,7 +114,7 @@ class Unet(object):
                 images = images.cuda()
 
             pr = self.net(images)[0]
-            pr = F.softmax(pr.permute(1, 2, 0), dim=-1).cpu().numpy().argmax(axis=-1)
+            pr = pr.permute(1, 2, 0).cpu().numpy().argmax(axis=-1)
             pr = pr[int((self.input_shape[0] - nh) // 2): int((self.input_shape[0] - nh) // 2 + nh), \
                  int((self.input_shape[1] - nw) // 2): int((self.input_shape[1] - nw) // 2 + nw)]
 
@@ -197,7 +122,7 @@ class Unet(object):
         for _ in range(test_interval):
             with torch.no_grad():
                 pr = self.net(images)[0]
-                pr = F.softmax(pr.permute(1, 2, 0), dim=-1).cpu().numpy().argmax(axis=-1)
+                pr = pr.permute(1, 2, 0).cpu().numpy().argmax(axis=-1)
                 pr = pr[int((self.input_shape[0] - nh) // 2): int((self.input_shape[0] - nh) // 2 + nh), \
                      int((self.input_shape[1] - nw) // 2): int((self.input_shape[1] - nw) // 2 + nw)]
         t2 = time.time()
@@ -244,26 +169,7 @@ class Unet(object):
     #   Generate mIoU evaluation mask
     # ---------------------------------------------------#
     def get_miou_png(self, image):
-        image = cvtColor(image)
-        orininal_h = np.array(image).shape[0]
-        orininal_w = np.array(image).shape[1]
-        image_data, nw, nh = resize_image(image, (self.input_shape[1], self.input_shape[0]))
-        image_data = np.expand_dims(np.transpose(preprocess_input(np.array(image_data, np.float32)), (2, 0, 1)), 0)
-
-        with torch.no_grad():
-            images = torch.from_numpy(image_data)
-            if self.cuda:
-                images = images.cuda()
-
-            pr = self.net(images)[0]
-            pr = F.softmax(pr.permute(1, 2, 0), dim=-1).cpu().numpy()
-            pr = pr[int((self.input_shape[0] - nh) // 2): int((self.input_shape[0] - nh) // 2 + nh), \
-                 int((self.input_shape[1] - nw) // 2): int((self.input_shape[1] - nw) // 2 + nw)]
-            pr = cv2.resize(pr, (orininal_w, orininal_h), interpolation=cv2.INTER_LINEAR)
-            pr = pr.argmax(axis=-1)
-
-        image = Image.fromarray(np.uint8(pr))
-        return image
+        return segment(self.net, image, "cuda" if self.cuda else "cpu", self.input_shape[0])
 
 
 class Unet_ONNX(object):
@@ -272,8 +178,8 @@ class Unet_ONNX(object):
         #   ONNX model path in model_data directory
         # -------------------------------------------------------------------#
         "onnx_path": 'model_data/models.onnx',
-        "num_classes": 21,
-        "backbone": "vgg",
+        "num_classes": 2,
+        "backbone": "resnet50",
         "input_shape": [512, 512],
         "mix_type": 0,
     }
@@ -350,8 +256,8 @@ class Unet_ONNX(object):
     def detect_image(self, image, count=False, name_classes=None):
         image = cvtColor(image)
         old_img = copy.deepcopy(image)
-        orininal_h = np.array(image).shape[0]
-        orininal_w = np.array(image).shape[1]
+        original_h = np.array(image).shape[0]
+        original_w = np.array(image).shape[1]
         image_data, nw, nh = resize_image(image, (self.input_shape[1], self.input_shape[0]))
         image_data = np.expand_dims(np.transpose(preprocess_input(np.array(image_data, np.float32)), (2, 0, 1)), 0)
 
@@ -366,12 +272,12 @@ class Unet_ONNX(object):
         pr = softmax(np.transpose(pr, (1, 2, 0)), -1)
         pr = pr[int((self.input_shape[0] - nh) // 2): int((self.input_shape[0] - nh) // 2 + nh), \
              int((self.input_shape[1] - nw) // 2): int((self.input_shape[1] - nw) // 2 + nw)]
-        pr = cv2.resize(pr, (orininal_w, orininal_h), interpolation=cv2.INTER_LINEAR)
+        pr = cv2.resize(pr, (original_w, original_h), interpolation=cv2.INTER_LINEAR)
         pr = pr.argmax(axis=-1)
 
         if count:
             classes_nums = np.zeros([self.num_classes])
-            total_points_num = orininal_h * orininal_w
+            total_points_num = original_h * original_w
             print('-' * 63)
             print("|%25s | %15s | %15s|" % ("Key", "Value", "Ratio"))
             print('-' * 63)
@@ -385,12 +291,12 @@ class Unet_ONNX(object):
             print("classes_nums:", classes_nums)
 
         if self.mix_type == 0:
-            seg_img = np.reshape(np.array(self.colors, np.uint8)[np.reshape(pr, [-1])], [orininal_h, orininal_w, -1])
+            seg_img = np.reshape(np.array(self.colors, np.uint8)[np.reshape(pr, [-1])], [original_h, original_w, -1])
             image = Image.fromarray(np.uint8(seg_img))
             image = Image.blend(old_img, image, 0.7)
 
         elif self.mix_type == 1:
-            seg_img = np.reshape(np.array(self.colors, np.uint8)[np.reshape(pr, [-1])], [orininal_h, orininal_w, -1])
+            seg_img = np.reshape(np.array(self.colors, np.uint8)[np.reshape(pr, [-1])], [original_h, original_w, -1])
             image = Image.fromarray(np.uint8(seg_img))
 
         elif self.mix_type == 2:

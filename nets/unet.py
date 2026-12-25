@@ -1,192 +1,111 @@
 import torch
-import torch.nn as nn
+from torch import nn
+from torch.nn import functional as F
+from torchvision import models
+
 from nets.resnet import resnet50
-from nets.vgg import VGG16
-from nets.densenet import DenseNet
-from nets.MobileNet import MobileNetV2
 
 
 class CBAM(nn.Module):
-    """Convolutional Block Attention Module with Dynamic Gating
-    Components:
-    - Channel attention with adaptive feature fusion
-    - Spatial attention with dynamic gate control
-    """
-
     def __init__(self, channels, reduction=16):
-        super(CBAM, self).__init__()
-        # Channel attention component
-        self.avg_pool = nn.AdaptiveAvgPool2d(1)
-        self.max_pool = nn.AdaptiveMaxPool2d(1)
-
-        # Shared MLP for channel attention
-        self.fc = nn.Sequential(
-            nn.Linear(channels, channels // reduction, bias=False),
-            nn.ReLU(inplace=True),
-            nn.Linear(channels // reduction, channels, bias=False),
+        super().__init__()
+        self.spectral = nn.Sequential(
+            nn.Conv1d(1, 1, 5, padding=2), nn.ReLU(),
+            nn.Conv1d(1, 1, 3, padding=1), nn.Sigmoid(),
         )
-
-        # Dynamic channel gating mechanism
-        self.channel_gate = nn.Sequential(
-            nn.Linear(2 * channels, channels // reduction),
-            nn.ReLU(),
-            nn.Linear(channels // reduction, channels),
-            nn.Sigmoid()
+        self.spatial = nn.Sequential(
+            nn.Conv2d(2, 1, (1, 7), padding=(0, 3)),
+            nn.Conv2d(1, 1, (7, 1), padding=(3, 0)), nn.Sigmoid(),
         )
-        self.channel_sigmoid = nn.Sigmoid()
-
-        # Spatial attention component
-        self.spatial_gate = nn.Conv2d(2, 2, kernel_size=7, padding=3, bias=False)
-        self.spatial_sigmoid_gate = nn.Sigmoid()
-        self.spatial_conv = nn.Conv2d(2, 1, kernel_size=7, padding=3, bias=False)
-        self.spatial_sigmoid = nn.Sigmoid()
+        hidden = max(1, channels // reduction)
+        self.gate = nn.Sequential(
+            nn.Conv2d(channels, hidden, 1), nn.ReLU(),
+            nn.Conv2d(hidden, 2, 1), nn.Softmax(dim=1),
+        )
 
     def forward(self, x):
-        b, c, h, w = x.size()
-
-        # ===== Channel Attention =====
-        # Extract pooled features
-        avg_out = self.fc(self.avg_pool(x).view(b, c))
-        max_out = self.fc(self.max_pool(x).view(b, c))
-
-        # Dynamic feature fusion
-        gate_input = torch.cat([self.avg_pool(x).view(b, c),
-                                self.max_pool(x).view(b, c)], dim=1)
-        fusion_gate = self.channel_gate(gate_input)
-        channel_att = fusion_gate * avg_out + (1 - fusion_gate) * max_out
-        channel_att = self.channel_sigmoid(channel_att).view(b, c, 1, 1)
-
-        # Apply channel-wise refinement
-        x = x * channel_att.expand_as(x)
-
-        # ===== Spatial Attention =====
-        # Aggregate spatial features
-        avg_out = torch.mean(x, dim=1, keepdim=True)
-        max_out, _ = torch.max(x, dim=1, keepdim=True)
-        spatial_feat = torch.cat([avg_out, max_out], dim=1)
-
-        # Spatial gating mechanism
-        spatial_gate = self.spatial_sigmoid_gate(self.spatial_gate(spatial_feat))
-        gated_feat = spatial_gate * spatial_feat
-
-        # Generate spatial attention weights
-        spatial_att = self.spatial_sigmoid(self.spatial_conv(gated_feat))
-
-        # Apply spatial refinement
-        x = x * spatial_att
-
-        return x
+        pooled = F.adaptive_avg_pool2d(x, 1)
+        weights = self.spectral(pooled.flatten(2).transpose(1, 2))
+        spectral = x * weights.transpose(1, 2).unsqueeze(-1)
+        context = torch.cat((spectral.mean(1, keepdim=True), spectral.amax(1, keepdim=True)), 1)
+        spatial = self.spatial(context)
+        gamma, beta = self.gate(pooled).chunk(2, dim=1)
+        return gamma * (spatial * x) + beta * x
 
 
 class unetUp(nn.Module):
-    """U-Net Decoder Block with Attention
-    Features:
-    - Bilinear upsampling
-    - Feature concatenation
-    - CBAM-enhanced feature refinement
-    """
+    def __init__(self, in_size, out_size, attention=True):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_size, out_size, 3, padding=1)
+        self.conv2 = nn.Conv2d(out_size, out_size, 3, padding=1)
+        self.cbam = CBAM(out_size) if attention else nn.Identity()
 
-    def __init__(self, in_size, out_size):
-        super(unetUp, self).__init__()
-        self.conv1 = nn.Conv2d(in_size, out_size, kernel_size=3, padding=1)
-        self.conv2 = nn.Conv2d(out_size, out_size, kernel_size=3, padding=1)
-        self.up = nn.UpsamplingBilinear2d(scale_factor=2)
-        self.relu = nn.ReLU(inplace=True)
-        self.cbam = CBAM(out_size)  # Integrated attention module
+    def forward(self, skip, deep):
+        deep = F.interpolate(deep, size=skip.shape[-2:], mode="bilinear", align_corners=True)
+        x = F.relu(self.conv1(torch.cat((skip, deep), 1)))
+        return self.cbam(F.relu(self.conv2(x)))
 
-    def forward(self, inputs1, inputs2):
-        # Feature fusion and processing
-        outputs = torch.cat([inputs1, self.up(inputs2)], 1)
-        outputs = self.conv1(outputs)
-        outputs = self.relu(outputs)
-        outputs = self.conv2(outputs)
-        outputs = self.cbam(outputs)  # Attention-based refinement
-        outputs = self.relu(outputs)
+
+class Pyramid(nn.Module):
+    def __init__(self, features, indices):
+        super().__init__()
+        self.features = features
+        self.indices = indices
+
+    def forward(self, x):
+        outputs = []
+        for i, layer in enumerate(self.features):
+            x = layer(x)
+            if i in self.indices:
+                outputs.append(x)
         return outputs
 
 
+def encoder(name, pretrained):
+    weights = "DEFAULT" if pretrained else None
+    if name == "resnet50":
+        return resnet50(pretrained), [64, 256, 512, 1024, 2048]
+    if name == "vgg":
+        layers = models.vgg16(weights=weights).features[:-1]
+        return Pyramid(layers, (3, 8, 15, 22, 29)), [64, 128, 256, 512, 512]
+    if name == "densenet":
+        layers = models.densenet121(weights=weights).features
+        return Pyramid(layers, (2, 4, 6, 8, 11)), [64, 256, 512, 1024, 1024]
+    if name == "mobilenet":
+        layers = models.mobilenet_v2(weights=weights).features[:18]
+        return Pyramid(layers, (1, 3, 6, 13, 17)), [16, 24, 32, 96, 320]
+    raise ValueError(f"Unknown backbone: {name}")
+
+
 class Unet(nn.Module):
-    """U-Net Architecture with Multi-backbone Support
-    Supported backbones: VGG16, ResNet50, DenseNet, MobileNetV2
-    Features:
-    - Feature pyramid integration
-    - Optional post-processing convolution
-    - Backbone freezing capability
-    """
-
-    def __init__(self, num_classes=21, pretrained=False, backbone='vgg'):
-        super(Unet, self).__init__()
-        # Backbone initialization
-        if backbone == 'vgg':
-            self.vgg = VGG16(pretrained=pretrained)
-            in_filters = [192, 384, 768, 1024]
-        elif backbone == "resnet50":
-            self.resnet = resnet50(pretrained=pretrained)
-            in_filters = [192, 512, 1024, 3072]
-        elif backbone == "densenet":
-            self.densenet = DenseNet(pretrained=pretrained)
-            in_filters = [192, 384, 768, 1024]
-        elif backbone == "mobilenet":
-            self.mobilenet = MobileNetV2(pretrained=pretrained)
-            in_filters = [192, 384, 768, 1024]
-        else:
-            raise ValueError(f'Unsupported backbone: {backbone}. Use vgg, resnet50, densenet, mobilenet')
-
-        # Decoder configuration
-        out_filters = [64, 128, 256, 512]
-        self.up_concat4 = unetUp(in_filters[3], out_filters[3])
-        self.up_concat3 = unetUp(in_filters[2], out_filters[2])
-        self.up_concat2 = unetUp(in_filters[1], out_filters[1])
-        self.up_concat1 = unetUp(in_filters[0], out_filters[0])
-
-        # ResNet-specific post-processing
-        if backbone == 'resnet50':
-            self.up_conv = nn.Sequential(
-                nn.UpsamplingBilinear2d(scale_factor=2),
-                nn.Conv2d(out_filters[0], out_filters[0], kernel_size=3, padding=1),
-                nn.ReLU(),
-                nn.Conv2d(out_filters[0], out_filters[0], kernel_size=3, padding=1),
-                nn.ReLU(),
-            )
-        else:
-            self.up_conv = None
-
-        # Final classification layer
-        self.final = nn.Conv2d(out_filters[0], num_classes, 1)
+    def __init__(self, num_classes=2, pretrained=False, backbone="resnet50", attention=True):
+        super().__init__()
         self.backbone = backbone
+        self.encoder, channels = encoder(backbone, pretrained)
+        c1, c2, c3, c4, c5 = channels
+        self.up_concat4 = unetUp(c4 + c5, 512, attention)
+        self.up_concat3 = unetUp(c3 + 512, 256, attention)
+        self.up_concat2 = unetUp(c2 + 256, 128, attention)
+        self.up_concat1 = unetUp(c1 + 128, 64, attention)
+        self.up_conv = None if backbone == "vgg" else nn.Sequential(
+            nn.Conv2d(64, 64, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(64, 64, 3, padding=1), nn.ReLU(),
+        )
+        self.final = nn.Conv2d(64, num_classes, 1)
 
     def forward(self, inputs):
-        # Feature extraction
-        if self.backbone == "vgg":
-            [feat1, feat2, feat3, feat4, feat5] = self.vgg.forward(inputs)
-        elif self.backbone == "resnet50":
-            [feat1, feat2, feat3, feat4, feat5] = self.resnet.forward(inputs)
-        elif self.backbone == "densenet":
-            [feat1, feat2, feat3, feat4, feat5] = self.densenet.forward(inputs)
-        elif self.backbone == "mobilenet":
-            [feat1, feat2, feat3, feat4, feat5] = self.mobilenet.forward(inputs)
-
-        # Decoder processing
-        up4 = self.up_concat4(feat4, feat5)
-        up3 = self.up_concat3(feat3, up4)
-        up2 = self.up_concat2(feat2, up3)
-        up1 = self.up_concat1(feat1, up2)
-
-        # Post-processing for ResNet
+        a, b, c, d, e = self.encoder(inputs)
+        x = self.up_concat4(d, e)
+        x = self.up_concat3(c, x)
+        x = self.up_concat2(b, x)
+        x = self.up_concat1(a, x)
         if self.up_conv is not None:
-            up1 = self.up_conv(up1)
-
-        # Final prediction
-        return self.final(up1)
+            x = F.interpolate(x, size=inputs.shape[-2:], mode="bilinear", align_corners=True)
+            x = self.up_conv(x)
+        return self.final(x)
 
     def freeze_backbone(self):
-        """Immobilize backbone parameters for transfer learning"""
-        backbone = getattr(self, self.backbone)
-        for param in backbone.parameters():
-            param.requires_grad = False
+        self.encoder.requires_grad_(False)
 
     def unfreeze_backbone(self):
-        """Activate backbone parameters for fine-tuning"""
-        backbone = getattr(self, self.backbone)
-        for param in backbone.parameters():
-            param.requires_grad = True
+        self.encoder.requires_grad_(True)

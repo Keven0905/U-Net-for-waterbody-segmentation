@@ -2,84 +2,52 @@ import math
 from functools import partial
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
+from torch.nn import functional as F
 
 
-def CE_Loss(inputs, target, cls_weights, num_classes=2):
-    """Cross-Entropy Loss with spatial dimension alignment
-    Args:
-        inputs: Network output [N, C, H, W]
-        target: Ground truth [N, H, W]
-        cls_weights: Class weighting tensor
-        num_classes: Number of semantic classes (ignore index)
-    """
-    n, c, h, w = inputs.size()
-    nt, ht, wt = target.size()
-
-    # Spatial resolution alignment
-    if h != ht or w != wt:
-        inputs = F.interpolate(inputs, size=(ht, wt), mode="bilinear", align_corners=True)
-
-    # Flatten tensors for loss calculation
-    temp_inputs = inputs.permute(0, 2, 3, 1).contiguous().view(-1, c)
-    temp_target = target.view(-1)
-
-    return nn.CrossEntropyLoss(weight=cls_weights, ignore_index=num_classes)(temp_inputs, temp_target)
+def align(inputs, target):
+    if inputs.shape[-2:] != target.shape[1:3]:
+        return F.interpolate(inputs, size=target.shape[1:3], mode="bilinear", align_corners=True)
+    return inputs
 
 
-def Focal_Loss(inputs, target, cls_weights, num_classes=2, alpha=0.5, gamma=2):
-    """Focal Loss for class imbalance mitigation
-    Args:
-        alpha: Balancing parameter (0.5 for default class balance)
-        gamma: Focusing parameter (>0 reduces well-classified example weight)
-    """
-    n, c, h, w = inputs.size()
-    nt, ht, wt = target.size()
+def CE_Loss(inputs, target, cls_weights=None, num_classes=2):
+    ce = F.cross_entropy(align(inputs, target), target, weight=cls_weights,
+                         ignore_index=num_classes, reduction="sum")
+    valid = target != num_classes
+    denominator = valid.sum() if cls_weights is None else cls_weights[target[valid]].sum()
+    return ce / denominator.clamp_min(1e-7)
 
-    # Spatial alignment
-    if h != ht or w != wt:
-        inputs = F.interpolate(inputs, size=(ht, wt), mode="bilinear", align_corners=True)
 
-    # Tensor reshaping
-    temp_inputs = inputs.permute(0, 2, 3, 1).contiguous().view(-1, c)
-    temp_target = target.view(-1)
-
-    # Focal loss computation
-    logpt = -nn.CrossEntropyLoss(weight=cls_weights, ignore_index=num_classes,
-                                 reduction='none')(temp_inputs, temp_target)
-    pt = torch.exp(logpt)
+def Focal_Loss(inputs, target, cls_weights=None, num_classes=2, alpha=.5, gamma=2):
+    ce = F.cross_entropy(align(inputs, target), target, ignore_index=num_classes, reduction="none")
+    loss = (1 - torch.exp(-ce)).pow(gamma) * ce
+    if cls_weights is not None:
+        loss = loss * cls_weights[target.clamp_max(num_classes - 1)]
     if alpha is not None:
-        logpt *= alpha  # Class balancing
-    loss = -((1 - pt) ** gamma) * logpt  # Example focusing
-    return loss.mean()
+        loss = loss * alpha
+    return loss.sum() / (target != num_classes).sum().clamp_min(1)
 
 
 def Dice_loss(inputs, target, beta=1, smooth=1e-5):
-    """Dice Loss with F-beta score formulation
-    Args:
-        beta: Weighting between precision and recall (β>1 emphasizes recall)
-        smooth: Numerical stability constant
-    """
-    n, c, h, w = inputs.size()
-    nt, ht, wt, ct = target.size()
+    classes = inputs.size(1)
+    probs = align(inputs, target).softmax(1).movedim(1, -1)
+    if target.ndim == 3:
+        target = F.one_hot(target, classes + 1)
+    truth = target[..., :classes].to(probs.dtype)
+    probs = probs * truth.sum(-1, keepdim=True)
+    dims = (0, 1, 2)
+    overlap = (probs * truth).sum(dims)
+    total = probs.sum(dims) + beta ** 2 * truth.sum(dims)
+    return 1 - (((1 + beta ** 2) * overlap + smooth) / (total + smooth)).mean()
 
-    # Resolution matching
-    if h != ht or w != wt:
-        inputs = F.interpolate(inputs, size=(ht, wt), mode="bilinear", align_corners=True)
 
-    # Probability normalization
-    temp_inputs = torch.softmax(inputs.permute(0, 2, 3, 1).contiguous().view(n, -1, c), -1)
-    temp_target = target.view(n, -1, ct)
-
-    # Confusion matrix components
-    tp = torch.sum(temp_target[..., :-1] * temp_inputs, dim=[0, 1])  # True positives
-    fp = torch.sum(temp_inputs, dim=[0, 1]) - tp  # False positives
-    fn = torch.sum(temp_target[..., :-1], dim=[0, 1]) - tp  # False negatives
-
-    # F-beta score calculation
-    score = ((1 + beta ** 2) * tp + smooth) / ((1 + beta ** 2) * tp + beta ** 2 * fn + fp + smooth)
-    return 1 - torch.mean(score)  # Dice loss formulation
+def segmentation_loss(logits, mask, classification="focal", lambda_cls=1., beta=1.):
+    classify = {"focal": Focal_Loss, "ce": CE_Loss}[classification]
+    loss = lambda_cls * classify(logits, mask)
+    if beta:
+        loss = loss + beta * Dice_loss(logits, mask)
+    return loss
 
 
 def weights_init(net, init_type='normal', init_gain=0.02):

@@ -184,26 +184,8 @@ def fit_one_epoch(model_train, model, loss_history, eval_callback, optimizer, ep
 def fit_one_epoch_no_val(model_train, model, loss_history, optimizer, epoch, epoch_step, gen, Epoch, cuda, dice_loss,
                          focal_loss, cls_weights, num_classes, fp16, scaler, save_period, save_dir, lambda_, beta,
                          local_rank=0):
-    """
-    Training cycle without validation (for scenarios with no validation set)
-    Maintains identical training logic excluding validation steps
-    """
-    # [Identical training logic as fit_one_epoch excluding validation phase]
-    # [...]
+    from utils.utils_fit import fit_one_epoch_no_val as train_without_validation
 
-    # Final Processing (No Validation)
-    if local_rank == 0:
-        pbar.close()
-        loss_history.append_loss(epoch + 1, total_loss / epoch_step)
-        print(f'Epoch:{epoch + 1}/{Epoch}\nTotal Loss: {total_loss / epoch_step:.3f}')
-
-        # Model Preservation Logic
-        if (epoch + 1) % save_period == 0 or epoch + 1 == Epoch:
-            torch.save(model.state_dict(),
-                       os.path.join(save_dir, f'ep{epoch + 1:03d}-loss{total_loss / epoch_step:.3f}.pth'))
-
-        if len(loss_history.losses) <= 1 or (total_loss / epoch_step) <= min(loss_history.losses):
-            print('Save best model to best_epoch_weights.pth')
-            torch.save(model.state_dict(), os.path.join(save_dir, "best_epoch_weights.pth"))
-
-        torch.save(model.state_dict(), os.path.join(save_dir, "last_epoch_weights.pth"))
+    return train_without_validation(model_train, model, loss_history, optimizer, epoch, epoch_step,
+                                    gen, Epoch, cuda, dice_loss, focal_loss, cls_weights, num_classes,
+                                    fp16, scaler, save_period, save_dir, local_rank, lambda_, beta)

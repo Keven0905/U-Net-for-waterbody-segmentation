@@ -31,8 +31,7 @@ class UnetDataset(Dataset):
         png = Image.open(os.path.join(self.dataset_path, "VOC2007/SegmentationClass", name + ".png"))
 
         # Apply data augmentation in training mode
-        if self.train:
-            jpg, png = self.get_random_data(jpg, png, self.input_shape, random=True)
+        jpg, png = self.get_random_data(jpg, png, self.input_shape, random=self.train)
 
         # Normalize image and convert to CxHxW format
         jpg = np.transpose(preprocess_input(np.array(jpg, np.float64)), [2, 0, 1])
